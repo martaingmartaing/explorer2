@@ -1,10 +1,71 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <CoreServices/CoreServices.h>
 #include <sys/statvfs.h>
 
 int main(int argc, const char * argv[]) {
     @autoreleasepool {
         if (argc < 2) return 0;
+
+        // Noms affichés (localisés) d'applications : --display-names <chemin.app>... -> un nom par ligne
+        if (argc >= 3 && strcmp(argv[1], "--display-names") == 0) {
+            for (int i = 2; i < argc; i++) {
+                NSString *p = [NSString stringWithUTF8String:argv[i]];
+                NSString *name = [[NSFileManager defaultManager] displayNameAtPath:p];
+                if ([name hasSuffix:@".app"]) name = [name substringToIndex:name.length - 4];
+                // Nom tel qu'affiché par le Finder / Spotlight dans la langue de l'utilisateur (ex. « Aperçu »)
+                NSString *spot = @"";
+                MDItemRef item = MDItemCreate(kCFAllocatorDefault, (__bridge CFStringRef)p);
+                if (item) {
+                    CFTypeRef v = MDItemCopyAttribute(item, kMDItemDisplayName);
+                    if (v && CFGetTypeID(v) == CFStringGetTypeID()) spot = (__bridge_transfer NSString *)v;
+                    else if (v) CFRelease(v);
+                    CFRelease(item);
+                }
+                if ([spot hasSuffix:@".app"]) spot = [spot substringToIndex:spot.length - 4];
+                printf("%s\t%s\n", (name ?: [[p lastPathComponent] stringByDeletingPathExtension]).UTF8String, spot.UTF8String);
+            }
+            return 0;
+        }
+
+        // Application par défaut d'une extension : --get-default-app <ext> / --set-default-app <ext> <chemin.app>
+        if (argc >= 3 && strcmp(argv[1], "--get-default-app") == 0) {
+            NSString *ext = [NSString stringWithUTF8String:argv[2]];
+            if (@available(macOS 12.0, *)) {
+                UTType *t = [UTType typeWithFilenameExtension:ext];
+                if (!t) return 1;
+                NSURL *u = [[NSWorkspace sharedWorkspace] URLForApplicationToOpenContentType:t];
+                if (!u) return 1;
+                printf("%s\n", u.path.UTF8String);
+                return 0;
+            }
+            return 1;
+        }
+        if (argc >= 4 && strcmp(argv[1], "--set-default-app") == 0) {
+            NSString *ext = [NSString stringWithUTF8String:argv[2]];
+            NSString *appPath = [NSString stringWithUTF8String:argv[3]];
+            NSURL *appURL = [NSURL fileURLWithPath:appPath];
+            if (@available(macOS 12.0, *)) {
+                UTType *t = [UTType typeWithFilenameExtension:ext];
+                if (!t) { fprintf(stderr, "Type de fichier inconnu pour .%s\n", argv[2]); return 2; }
+                __block NSError *err = nil;
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                [[NSWorkspace sharedWorkspace] setDefaultApplicationAtURL:appURL
+                                                       toOpenContentType:t
+                                                       completionHandler:^(NSError * _Nullable e) {
+                    err = e;
+                    dispatch_semaphore_signal(sem);
+                }];
+                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) != 0) {
+                    fprintf(stderr, "Délai dépassé (confirmation macOS non reçue)\n");
+                    return 3;
+                }
+                if (err) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return 4; }
+                return 0;
+            }
+            return 5;
+        }
 
         // Mode extraction d'icône d'application macOS (32x32 PNG sur stdout)
         if (argc >= 3 && strcmp(argv[1], "--icon") == 0) {

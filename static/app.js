@@ -453,8 +453,8 @@ function createTab(initialPath = null) {
     items: [],
     selectedPaths: [], // Multi-sélection de chemins
     lastSelectedIndex: -1, // Ancre pour Maj + Clic
-    sortField: 'name',
-    sortAsc: true,
+    sortField: 'modified',   // tri par défaut : date de dernière modification
+    sortAsc: false,          // les plus récents en premier
     searchQuery: '',
   };
 
@@ -4873,6 +4873,165 @@ function positionContextMenu(e) {
 
 function closeContextMenu() {
   elements.contextMenu.style.display = 'none';
+  closeOpenWithMenu();
+}
+
+// ===================== « OUVRIR AVEC » (applications des dossiers Applications) =====================
+let applicationsCache = null;
+
+async function loadApplicationsList() {
+  if (applicationsCache) return applicationsCache;
+  try {
+    const res = await fetch('/api/apps/list');
+    applicationsCache = res.ok ? await res.json() : [];
+  } catch (e) {
+    applicationsCache = [];
+  }
+  // Rafraîchi à chaque ouverture après 60 s (installations récentes)
+  setTimeout(() => { applicationsCache = null; }, 60000);
+  return applicationsCache;
+}
+
+function closeOpenWithMenu() {
+  const m = document.getElementById('openWithMenu');
+  if (m) m.remove();
+}
+
+async function openWithApplication(paths, app, always = false) {
+  try {
+    const res = await fetch('/api/fs/open-with', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths, app_path: app.path, set_default: always })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `Impossible d'ouvrir avec ${app.name}`);
+    if (always && Array.isArray(data.default_changed_for) && data.default_changed_for.length) {
+      const exts = data.default_changed_for.map(e => '.' + e).join(', ');
+      showToast(`Les fichiers ${exts} s'ouvriront désormais avec ${app.name}`, 'success');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function revealInFinder(paths) {
+  try {
+    const res = await fetch('/api/fs/reveal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paths })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || "Impossible d'afficher l'élément dans le Finder");
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function getOpenWithExtension(paths, items) {
+  const tab = getActiveTab();
+  const list = (tab && tab.items) || [];
+  for (const p of paths) {
+    const it = list.find(i => i.path === p);
+    if (it && !it.is_dir) {
+      const m = /\.([^./]+)$/.exec(it.name);
+      if (m) return m[1].toLowerCase();
+    }
+  }
+  return '';
+}
+
+async function showOpenWithMenu(anchorEl, paths, always = false) {
+  closeOpenWithMenu();
+  const ext = getOpenWithExtension(paths);
+  const menu = document.createElement('div');
+  menu.id = 'openWithMenu';
+  menu.className = 'context-menu open-with-menu';
+  menu.innerHTML = `
+    <input type="text" class="open-with-filter" placeholder="Filtrer les applications..." spellcheck="false">
+    <div class="open-with-list"><div class="open-with-empty">Chargement des applications...</div></div>
+  `;
+  menu.addEventListener('click', (e) => e.stopPropagation());
+  document.body.appendChild(menu);
+
+  const place = () => {
+    const a = anchorEl.getBoundingClientRect();
+    const mr = menu.getBoundingClientRect();
+    let x = a.right + 2;
+    if (x + mr.width > window.innerWidth - 8) x = Math.max(8, a.left - mr.width - 2);
+    let y = a.top;
+    if (y + mr.height > window.innerHeight - 8) y = Math.max(8, window.innerHeight - mr.height - 8);
+    menu.style.left = `${Math.round(x)}px`;
+    menu.style.top = `${Math.round(y)}px`;
+  };
+  menu.style.display = 'block';
+  place();
+
+  const [apps, info] = await Promise.all([
+    loadApplicationsList(),
+    ext ? fetch(`/api/apps/open-with-info?ext=${encodeURIComponent(ext)}`).then(r => r.ok ? r.json() : null).catch(() => null) : Promise.resolve(null)
+  ]);
+  if (!document.body.contains(menu)) return;
+  const recents = (info && info.recents) || [];
+  const defaultPath = (info && info.default) || '';
+  const list = menu.querySelector('.open-with-list');
+  const filter = menu.querySelector('.open-with-filter');
+
+  const makeRow = (app) => {
+    const row = document.createElement('div');
+    row.className = 'context-menu-item open-with-item';
+    const isDefault = defaultPath && app.path === defaultPath;
+    row.innerHTML = `<img src="${API_BASE}/api/taskmgr/process-icon?path=${encodeURIComponent(app.path)}" width="16" height="16" loading="lazy" onerror="this.onerror=null;this.src='static/icons/win98/file_exe.png';" alt=""><span>${escapeHtml(app.name)}</span>${isDefault ? '<span class="open-with-default">(par défaut)</span>' : ''}`;
+    row.title = app.path;
+    row.onclick = () => {
+      closeContextMenu();
+      openWithApplication(paths, app, always);
+    };
+    return row;
+  };
+  const addHeader = (text) => {
+    const h = document.createElement('div');
+    h.className = 'open-with-header';
+    h.textContent = text;
+    list.appendChild(h);
+  };
+
+  const render = (q) => {
+    const query = (q || '').trim().toLowerCase();
+    list.innerHTML = '';
+    if (query) {
+      const shown = apps.filter(a => a.name.toLowerCase().includes(query) || (a.file_name || '').toLowerCase().includes(query));
+      if (!shown.length) {
+        list.innerHTML = '<div class="open-with-empty">Aucune application trouvée</div>';
+        return;
+      }
+      shown.forEach(a => list.appendChild(makeRow(a)));
+      return;
+    }
+    if (recents.length) {
+      addHeader(ext ? `Récents (.${ext})` : 'Récents');
+      recents.forEach(a => list.appendChild(makeRow(a)));
+      addHeader('Toutes les applications');
+    }
+    if (!apps.length) {
+      list.innerHTML = '<div class="open-with-empty">Aucune application détectée</div>';
+      return;
+    }
+    apps.forEach(a => list.appendChild(makeRow(a)));
+  };
+  render('');
+  place();
+  filter.oninput = () => render(filter.value);
+  filter.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') closeContextMenu();
+    if (e.key === 'Enter') {
+      const first = list.querySelector('.open-with-item');
+      if (first) first.click();
+    }
+  };
+  filter.focus();
 }
 
 function openItemContextMenu(e, item, customPaths = null) {
@@ -4917,6 +5076,17 @@ function openItemContextMenu(e, item, customPaths = null) {
       </div>
       <div class="context-menu-separator"></div>
     ` : ''}
+    ${!isApp ? `<div class="context-menu-item" id="ctxOpenWith">
+      ${ICONS.open} <span>Ouvrir avec</span><span class="menu-shortcut">▸</span>
+    </div>` : ''}
+    ${(!isApp && !isDir && /\.[^./]+$/.test(item.name)) ? `<div class="context-menu-item" id="ctxAlwaysOpenWith">
+      ${ICONS.open} <span>Toujours ouvrir avec</span><span class="menu-shortcut">▸</span>
+    </div>` : ''}
+    <div class="context-menu-item" id="ctxRevealFinder">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><path d="M9 9h.01M15 9h.01M8 15c1.2 1.5 2.7 2 4 2s2.8-.5 4-2"></path></svg>
+      <span>Afficher dans le Finder</span>
+    </div>
+    <div class="context-menu-separator"></div>
     <div class="context-menu-item" id="ctxCompressZip">
       ${ICONS.fileZip} <span>Compresser en .zip</span>
     </div>
@@ -4985,6 +5155,27 @@ function openItemContextMenu(e, item, customPaths = null) {
       else openItem(item.path);
     };
   };
+
+  [['ctxOpenWith', false], ['ctxAlwaysOpenWith', true]].forEach(([id, always]) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    let hoverTimer = null;
+    el.onclick = (e) => { e.stopPropagation(); showOpenWithMenu(el, targetPaths, always); };
+    el.onmouseenter = () => { hoverTimer = setTimeout(() => showOpenWithMenu(el, targetPaths, always), 250); };
+    el.onmouseleave = () => { clearTimeout(hoverTimer); };
+  });
+  // Survoler une autre entrée referme le sous-menu
+  elements.contextMenu.querySelectorAll('.context-menu-item').forEach(el => {
+    if (el.id !== 'ctxOpenWith' && el.id !== 'ctxAlwaysOpenWith') el.addEventListener('mouseenter', closeOpenWithMenu);
+  });
+
+  const revealEl = document.getElementById('ctxRevealFinder');
+  if (revealEl) {
+    revealEl.onclick = () => {
+      closeContextMenu();
+      revealInFinder(targetPaths);
+    };
+  }
 
   const extractEl = document.getElementById('ctxExtractHere');
   if (extractEl) {
@@ -5427,6 +5618,13 @@ function openBackgroundContextMenu(e) {
 }
 
 document.addEventListener('click', () => closeContextMenu());
+// Un clic ailleurs (même sur une zone qui bloque la propagation, ex. une ligne de fichier) ferme les menus contextuels
+document.addEventListener('mousedown', (e) => {
+  const inMenu = e.target.closest && (e.target.closest('#contextMenu') || e.target.closest('#openWithMenu'));
+  if (!inMenu) closeContextMenu();
+}, true);
+window.addEventListener('blur', () => closeContextMenu());
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeContextMenu(); }, true);
 
 async function showModal(title, defaultValue, confirmLabel) {
   if (window.electronAPI?.openPromptWindow) {

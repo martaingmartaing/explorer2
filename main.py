@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import unicodedata
 import time
 import struct
 import shutil
@@ -4428,6 +4429,203 @@ def open_item(req: OpenRequest):
         return {"status": "ok", "message": f"Ouverture : {norm_path}"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class RevealRequest(BaseModel):
+    paths: List[str]
+
+
+@app.post("/api/fs/reveal")
+def reveal_in_finder(req: RevealRequest):
+    """Affiche les éléments dans le Finder (ouvre le dossier parent avec l'élément sélectionné)."""
+    valid = [os.path.normpath(os.path.abspath(p)) for p in req.paths if p and os.path.exists(p)]
+    if not valid:
+        raise HTTPException(status_code=404, detail="Élément introuvable.")
+    try:
+        subprocess.Popen(["open", "-R", *valid])
+        return {"status": "ok", "count": len(valid)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+_APP_DIRS = ["/Applications", "/System/Applications", "/System/Cryptexes/App/System/Applications", os.path.expanduser("~/Applications")]
+_apps_cache: Dict[str, Any] = {"t": 0.0, "apps": []}
+
+
+def _scan_applications() -> List[Dict[str, str]]:
+    found: Dict[str, Dict[str, str]] = {}
+    for base in _APP_DIRS:
+        if not os.path.isdir(base):
+            continue
+        # Dossier + un niveau de sous-dossiers (ex. Utilities, Adobe..., Microsoft...)
+        scan_dirs = [base]
+        try:
+            for entry in os.scandir(base):
+                if entry.is_dir(follow_symlinks=False) and not entry.name.endswith(".app") and not entry.name.startswith("."):
+                    scan_dirs.append(entry.path)
+        except OSError:
+            pass
+        for d in scan_dirs:
+            try:
+                for entry in os.scandir(d):
+                    if entry.name.endswith(".app") and entry.is_dir(follow_symlinks=True) and not entry.name.startswith("."):
+                        name = entry.name[:-4]
+                        key = name.lower()
+                        # /Applications prime sur /System/Applications en cas de doublon
+                        if key not in found:
+                            found[key] = {"name": name, "path": entry.path}
+            except OSError:
+                continue
+    apps = list(found.values())
+    for a in apps:
+        a["file_name"] = a["name"]
+    # Noms localisés (ex. « Preview » s'appelle « Aperçu » en français), via l'outil natif
+    helper = _find_native_helper() if "_find_native_helper" in globals() else None
+    if helper and apps:
+        try:
+            r = subprocess.run([helper, "--display-names", *[a["path"] for a in apps]],
+                               capture_output=True, text=True, timeout=15)
+            lines = r.stdout.splitlines()
+            if r.returncode == 0 and len(lines) == len(apps):
+                for a, line in zip(apps, lines):
+                    disp, _, fr = line.partition("\t")
+                    disp, fr = (unicodedata.normalize("NFC", x.replace("\xa0", " ")).strip() for x in (disp, fr))
+                    # Nom affiché : français s'il existe (interface en français), sinon nom système
+                    a["name"] = fr or disp or a["name"]
+                    # Autres noms utilisables dans le filtre (ex. « Preview » pour « Aperçu »)
+                    a["file_name"] = " ".join(x for x in dict.fromkeys([a["file_name"], disp]) if x)
+        except Exception:
+            pass
+    return sorted(apps, key=lambda a: a["name"].lower())
+
+
+@app.get("/api/apps/list")
+def list_applications():
+    """Applications installées (dossiers Applications) proposées dans « Ouvrir avec »."""
+    now = time.time()
+    if now - _apps_cache["t"] > 30 or not _apps_cache["apps"]:
+        _apps_cache["apps"] = _scan_applications()
+        _apps_cache["t"] = now
+    return _apps_cache["apps"]
+
+
+OPEN_WITH_RECENTS_FILE = USER_DATA_DIR / "open_with_recents.json"
+_open_with_lock = threading.Lock()
+OPEN_WITH_RECENTS_MAX = 5
+
+
+def _find_native_helper() -> Optional[str]:
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (
+        os.path.join(os.path.dirname(sys.executable), "bin", "mac-clipboard"),
+        os.path.join(os.path.dirname(sys.executable), "..", "bin", "mac-clipboard"),
+        os.path.join(here, "bin", "mac-clipboard"),
+        os.path.join(here, "..", "bin", "mac-clipboard"),
+        "/Applications/Explorer 2.app/Contents/Resources/bin/mac-clipboard",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _ext_of(path: str) -> str:
+    return os.path.splitext(path)[1].lstrip(".").lower()
+
+
+def _load_open_with_recents() -> Dict[str, List[str]]:
+    try:
+        with open(OPEN_WITH_RECENTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _remember_open_with(exts: List[str], app_path: str) -> None:
+    """Place l'application en tête des récents de chaque extension (max 5)."""
+    exts = [e for e in dict.fromkeys(exts) if e]
+    if not exts:
+        return
+    with _open_with_lock:
+        data = _load_open_with_recents()
+        for e in exts:
+            lst = [p for p in data.get(e, []) if p != app_path]
+            data[e] = ([app_path] + lst)[:OPEN_WITH_RECENTS_MAX]
+        try:
+            USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = OPEN_WITH_RECENTS_FILE.with_suffix(".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, OPEN_WITH_RECENTS_FILE)
+        except Exception:
+            pass
+
+
+def _default_app_for_ext(ext: str) -> str:
+    helper = _find_native_helper()
+    if not helper or not ext:
+        return ""
+    try:
+        r = subprocess.run([helper, "--get-default-app", ext], capture_output=True, text=True, timeout=3)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+@app.get("/api/apps/open-with-info")
+def open_with_info(ext: str = Query("")):
+    """Applications récentes pour cette extension + application par défaut actuelle."""
+    e = ext.strip().lstrip(".").lower()
+    recents = []
+    for p in _load_open_with_recents().get(e, []):
+        if os.path.isdir(p) and p.endswith(".app"):
+            recents.append({"name": next((x["name"] for x in (_apps_cache["apps"] or _scan_applications()) if x["path"] == p), os.path.basename(p)[:-4]),
+                            "file_name": os.path.basename(p)[:-4], "path": p})
+    return {"ext": e, "recents": recents, "default": _default_app_for_ext(e)}
+
+
+class OpenWithRequest(BaseModel):
+    paths: List[str]
+    app_path: str
+    set_default: bool = False   # « Toujours ouvrir avec » : change aussi l'application par défaut des extensions
+
+
+@app.post("/api/fs/open-with")
+def open_with_application(req: OpenWithRequest):
+    app_path = os.path.normpath(req.app_path)
+    allowed = any(app_path.startswith(os.path.normpath(d) + os.sep) for d in _APP_DIRS)
+    if not allowed or not app_path.endswith(".app") or not os.path.isdir(app_path):
+        raise HTTPException(status_code=400, detail="Application invalide.")
+    valid = [os.path.normpath(os.path.abspath(p)) for p in req.paths if p and os.path.exists(p)]
+    if not valid:
+        raise HTTPException(status_code=404, detail="Élément introuvable.")
+
+    exts = [_ext_of(p) for p in valid if os.path.isfile(p)]
+    changed: List[str] = []
+    if req.set_default:
+        helper = _find_native_helper()
+        if not helper:
+            raise HTTPException(status_code=500, detail="Outil natif introuvable : impossible de changer l'application par défaut.")
+        for e in dict.fromkeys(x for x in exts if x):
+            try:
+                r = subprocess.run([helper, "--set-default-app", e, app_path], capture_output=True, text=True, timeout=40)
+            except subprocess.TimeoutExpired:
+                raise HTTPException(status_code=408, detail="macOS n'a pas confirmé le changement d'application par défaut.")
+            if r.returncode != 0:
+                raise HTTPException(status_code=400, detail=(r.stderr.strip() or f"Impossible de définir l'application par défaut pour .{e}"))
+            changed.append(e)
+        if not changed:
+            raise HTTPException(status_code=400, detail="Aucune extension de fichier à associer (dossier ou fichier sans extension).")
+
+    try:
+        res = subprocess.run(["open", "-a", app_path, *valid], capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            raise HTTPException(status_code=400, detail=(res.stderr.strip() or "Impossible d'ouvrir avec cette application."))
+    except subprocess.TimeoutExpired:
+        raise HTTPException(status_code=408, detail="L'application met trop de temps à répondre.")
+
+    _remember_open_with(exts, app_path)
+    return {"status": "ok", "default_changed_for": changed, "app_name": os.path.basename(app_path)[:-4]}
 
 
 class CalculateSizeRequest(BaseModel):
